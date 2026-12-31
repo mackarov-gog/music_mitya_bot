@@ -1,9 +1,22 @@
+import asyncio
+
 import discord
 from discord.ext import commands
 from discord import app_commands
 from utils import db
 from utils.i18n import SUPPORTED_LANGUAGES, get_lang, set_lang, t, desc_localizations
-from utils.music_player import load_guild_state, show_menu, get_universal_embed, playback_timers, last_played_items
+from utils.music_player import (
+    enqueue_items,
+    get_queue,
+    get_universal_embed,
+    is_chain_play_enabled,
+    last_played_items,
+    load_guild_state,
+    playback_timers,
+    play_next,
+    radio_pause_states,
+    show_menu,
+)
 
 
 class LanguageSelectView(discord.ui.View):
@@ -79,6 +92,7 @@ class HelpMenuCog(commands.Cog):
             value=(
                 f"`/play <query>` — {t(lang, 'cmd_play')}\n"
                 f"`/radio <query>` — {t(lang, 'cmd_radio')}\n"
+                f"`/library [query]` — {t(lang, 'cmd_library')}\n"
                 f"`/playlocal [name]` — {t(lang, 'cmd_playlocal')}"
             ),
             inline=False,
@@ -100,6 +114,7 @@ class HelpMenuCog(commands.Cog):
             name=t(lang, 'help_settings'),
             value=(
                 f"`/chainplay` — {t(lang, 'cmd_chainplay')}\n"
+                f"`/start` — {t(lang, 'cmd_start')}\n"
                 f"`/language` — {t(lang, 'cmd_language')}\n"
                 f"`/menu` — {t(lang, 'cmd_menu')}\n"
                 f"`/help` — {t(lang, 'cmd_help')}"
@@ -143,6 +158,100 @@ class HelpMenuCog(commands.Cog):
     @app_commands.command(name='menu', description="Показать панель управления плеером")
     async def menu(self, interaction: discord.Interaction):
         await show_menu(interaction, self.bot)
+
+    @app_commands.command(
+        name='start',
+        description="Запустить бота: подключиться и начать воспроизведение",
+    )
+    async def start(self, interaction: discord.Interaction):
+        """Connect to voice and resume/start the queue, autoplay or last track."""
+        if not interaction.user.voice:
+            return await interaction.response.send_message(
+                "❌ Вы не в голосовом канале!", ephemeral=True
+            )
+
+        await interaction.response.defer()
+        guild = interaction.guild
+        guild_id = guild.id
+        voice_channel = interaction.user.voice.channel
+        voice_client = guild.voice_client
+
+        if voice_client is not None and not voice_client.is_connected():
+            try:
+                await voice_client.disconnect(force=True)
+            except Exception:
+                pass
+            voice_client = None
+
+        if voice_client is None:
+            try:
+                voice_client = await voice_channel.connect(timeout=20.0)
+            except asyncio.TimeoutError:
+                if guild.voice_client:
+                    await guild.voice_client.disconnect(force=True)
+                return await interaction.followup.send(
+                    "❌ Discord не отвечает. Не удалось подключиться к голосовому каналу."
+                )
+            except Exception as e:
+                return await interaction.followup.send(f"❌ Ошибка подключения: {e}")
+        elif voice_client.channel != voice_channel:
+            await voice_client.move_to(voice_channel)
+
+        try:
+            await load_guild_state(guild_id)
+        except Exception:
+            pass
+
+        # Radio pause is emulated by stopping playback and keeping the station
+        # at the head of the queue.
+        if radio_pause_states.get(guild_id):
+            radio_pause_states[guild_id] = False
+            await play_next(self.bot, guild)
+            return await interaction.followup.send("▶️ Продолжаю воспроизведение.")
+
+        if voice_client.is_paused():
+            voice_client.resume()
+            return await interaction.followup.send("▶️ Продолжаю воспроизведение.")
+
+        if voice_client.is_playing():
+            return await interaction.followup.send("🎵 Бот уже играет.")
+
+        queue = get_queue(self.bot, guild_id)
+        if queue:
+            await play_next(self.bot, guild)
+            if voice_client.is_playing() or voice_client.is_paused():
+                return await interaction.followup.send("▶️ Запускаю очередь.")
+            return await interaction.followup.send(
+                "❌ Не удалось запустить треки из очереди — проверь логи."
+            )
+
+        last_stack = last_played_items.get(guild_id)
+        if last_stack:
+            last_item = last_stack[-1]
+            last_item['channel'] = interaction.channel
+
+            if is_chain_play_enabled(guild_id):
+                await play_next(self.bot, guild)
+                if voice_client.is_playing() or voice_client.is_paused():
+                    return await interaction.followup.send("🎲 Запускаю автоподбор.")
+                return await interaction.followup.send(
+                    "❌ Не удалось подобрать следующий трек — проверь логи."
+                )
+
+            replay = dict(last_item)
+            replay.pop('source', None)
+            replay['channel'] = interaction.channel
+            # enqueue_items starts playback when the queue is idle.
+            await enqueue_items(self.bot, guild, [replay])
+            if voice_client.is_playing() or voice_client.is_paused():
+                return await interaction.followup.send("▶️ Запускаю последний трек.")
+            return await interaction.followup.send(
+                "❌ Не удалось запустить последний трек — проверь логи."
+            )
+
+        return await interaction.followup.send(
+            "📭 Очередь пуста. Добавь трек через `/play`, `/radio` или `/library`."
+        )
 
 
 async def setup(bot):

@@ -1,0 +1,5 @@
+# Local build override. The server deploy uses docker-compose.yml only and
+# pulls the published image from Docker Hub.
+services:
+  music-bot:
+    build: .

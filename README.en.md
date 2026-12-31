@@ -14,13 +14,13 @@ _🌍 [Русский](README.ru.md) | 📄 [Main README](README.md)_
 
 | Feature | Description |
 |---|---|
-| 🎬 **YouTube** | Search by name or play by direct link via yt-dlp |
+| 🎬 **YouTube** | Search by name or play a direct link via yt-dlp (current clients + JS runtime) |
 | 📻 **Radio** | Interactive search over 30,000+ stations via `radio-browser.info` |
-| 📁 **Local library** | Streaming audio files from a server folder |
+| 📁 **Local library** | Search, pick, play-all and shuffle audio files in nested folders (MP3, FLAC, OGG, OPUS, M4A, WAV, etc.) |
 | 📋 **Server playlists** | Guild-wide shared playlists persisted in SQLite (survive restarts) |
-| 🔗 **Chain-play mode** | The bot auto-picks similar tracks when the queue is over |
+| 🔗 **Chain-play mode** | The bot auto-picks a similar YouTube track or a random local-library track when the queue is over |
 | 🔊 **Auto volume leveling** | `dynaudnorm` (FFmpeg) normalizes all sources + manual `/volume` |
-| 🎛 **Smart player** | 9 buttons: prev/play/skip/shuffle/repeat/queue/playlists/volume/stop |
+| 🎛 **Smart player** | 13 buttons: transport, queue, repeat, chain-play, add-to-playlist, seek, volume, language, stop |
 | 🖥 **Docker & Healthcheck** | Auto-restart on crash, healthcheck probe, watchdog on freeze |
 | 🔐 **Security** | Path traversal protection, parameterized SQL, owner check in selects |
 
@@ -30,7 +30,8 @@ _🌍 [Русский](README.ru.md) | 📄 [Main README](README.md)_
 
 ### Locally
 
-Requirements: **Python 3.10+**, [FFmpeg](https://ffmpeg.org/download.html).
+Requirements: **Python 3.11+**, [FFmpeg](https://ffmpeg.org/download.html),
+**Node.js 22+** (or Deno 2.3+) for full YouTube support.
 
 ```bash
 git clone https://github.com/your-username/music_mitya_bot.git
@@ -43,10 +44,19 @@ pip install -r requirements.txt
 
 ### Docker (recommended)
 
-FFmpeg is pre-configured in the image.
+FFmpeg and Node.js 22 are pre-configured in the image. The server pulls the
+published image from Docker Hub:
 
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
+```
+
+Local build and publishing:
+
+```bash
+docker build -t mackarovgog/music_mitya_bot:1.3.1 .
+docker push mackarovgog/music_mitya_bot:1.3.1
 ```
 
 ---
@@ -59,6 +69,11 @@ Create a `.env` file in the project root:
 TOKEN=your_bot_token
 MUSIC_FOLDER=./music_library
 # SYNC_GUILD_ID=123456789  # Guild ID for instant slash-command sync
+# YTDL_JS_RUNTIME=node      # node (default) or deno
+# YTDL_JS_RUNTIME_PATH=     # explicit node/deno path when it is not in PATH
+# YTDL_YOUTUBE_PLAYER_CLIENTS=default,-visionos  # YouTube clients (visionos excluded due to 403s)
+# YOUTUBE_COOKIES_FILE=     # optional cookies.txt for YouTube
+# YTDL_PROXY=http://...     # optional proxy for yt-dlp
 ```
 
 FFmpeg options and the normalization filter are configured in `config.py`.
@@ -73,31 +88,33 @@ FFmpeg options and the normalization filter are configured in `config.py`.
 
 | Command | Description |
 | :--- | :--- |
-| `/play <query>` | Search YouTube and enqueue (or by direct link) |
+| `/play <query>` | Search YouTube and enqueue, or open a YouTube / other yt-dlp-supported link |
 | `/radio <query>` | Find a radio station and stream it |
-| `/playlocal [name]` | Pick a local file from a list and play immediately (or by name) |
+| `/library [query]` | Search the local library, pick a track, play-all or shuffle |
+| `/playlocal` | Open the local file list and pick a track (no arguments) |
 | `/volume <0-200>` | Set volume (persisted per guild) |
 | `/queue` | Show the current queue |
 | `/pause` / `/resume` | Pause / resume |
 | `/skip` | Skip the current track |
 | `/stop` | Stop and clear the queue |
-| `/chainplay` | Toggle chain-play mode |
+| `/chainplay` | Toggle autoplay: similar YouTube tracks or a random local-library track |
+| `/start` | Start the bot: connect to voice, resume or start the queue |
 | `/skipto <count>` | Skip several tracks |
 | `/seek <seconds>` | Seek the track to a second |
 | `/menu` | Show the player panel again |
 | `/help` | Show command help |
 | `/language` | Choose language (RU/EN) |
 | `/playlist` | **Interactive playlist menu** (recommended) |
-| `/playlist create <name>` | Create a playlist |
-| `/playlist add <name> <query>` | Add a track by YouTube search |
-| `/playlist addurl <name> <url> [kind]` | Add by URL (YouTube/Radio) |
-| `/playlist addlocal <name> <file>` | Add a local file |
-| `/playlist list` | List server playlists |
-| `/playlist show <name>` | Show playlist tracks |
-| `/playlist play <name> [position] [append]` | Play a playlist into the queue |
-| `/playlist remove <name> <position>` | Remove a track |
-| `/playlist move <name> <from> <to>` | Move a track |
-| `/playlist delete <name>` | Delete a playlist |
+| `/playlist_create <name>` | Create a playlist |
+| `/playlist_add <name> <query>` | Add a track by YouTube search |
+| `/playlist_addurl <name> <url> [kind]` | Add by URL (YouTube/Radio) |
+| `/playlist_addlocal <name> <file>` | Add a local file (nested path supported; autocomplete included) |
+| `/playlist_list` | List server playlists |
+| `/playlist_show <name>` | Show playlist tracks |
+| `/playlist_play <name> [position] [append] [shuffle]` | Play a playlist into the queue (from a track, append or shuffle) |
+| `/playlist_remove <name> <position>` | Remove a track |
+| `/playlist_move <name> <from> <to>` | Move a track |
+| `/playlist_delete <name>` | Delete a playlist |
 
 ---
 
@@ -125,19 +142,20 @@ The **`/playlist`** command opens a button-driven panel for managing server play
 | **🗑 Delete** | Delete a playlist (confirmation) |
 | **🚪 Close** | Close the menu |
 
-Inside the track list: **◀️ ▶️** — pages, **🗑 Remove №** — modal to remove by position, **🚪 Back** — return to the menu.
+Inside the track list: a **dropdown** starts the playlist from the selected track, **▶️ Play all**,
+**🔀 Shuffle**, **◀️ ▶️** — pages, **🗑 Remove №** — remove by position, **🚪 Back** — return to the menu.
 
-> **Tip:** the traditional `/playlist ...` commands still work for quick actions.
+> **Tip:** quick actions are also available through `/playlist_create`, `/playlist_add`, `/playlist_play`, `/playlist_show`, and more — playlist names are autocompleted; see `/help` for the full list.
 
 ---
 
 ## 🎛 Interactive Player
 
-Every played track brings up the control panel (3 rows, 14 buttons):
+Every played track brings up the control panel (3 rows, 13 buttons):
 
 ```
 ⏮️ ⏯️ ⏭️ 🔀 🔁    ← previous / play-pause / skip / shuffle / repeat (off·one·all)
-🔗 📜 📋          ← chain-play / queue (paginated) / playlists
+🔗 📜 ➕          ← chain-play / queue (paginated) / add to playlist
 ⏩ ⏭ 🔊 🌐 ⏹️    ← seek / skip N / volume / language / stop
 ```
 

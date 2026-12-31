@@ -16,6 +16,11 @@ async def init_db(db_path: str = DB_PATH) -> None:
     """Create tables and open the shared connection (WAL mode)."""
     global _db
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    if _db is not None:
+        try:
+            await _db.close()
+        except Exception:
+            pass
     _db = await aiosqlite.connect(db_path)
     _db.row_factory = aiosqlite.Row
     await _db.execute("PRAGMA journal_mode=WAL;")
@@ -59,16 +64,33 @@ async def init_db(db_path: str = DB_PATH) -> None:
 
     # --- Schema migration ----------------------------------------------- #
     # CREATE TABLE IF NOT EXISTS does NOT add columns to an existing table.
-    # Ensure any newly introduced columns exist on pre-created databases.
+    # Ensure all settings exist on databases created by an older bot version;
+    # set_setting() only writes columns that are present in the table.
     cur = await _db.execute("PRAGMA table_info(guild_settings)")
     existing_columns = {row[1] for row in await cur.fetchall()}
     await cur.close()
 
     _migrations = {
+        'chain_play': "ALTER TABLE guild_settings ADD COLUMN chain_play INTEGER NOT NULL DEFAULT 0",
+        'volume': "ALTER TABLE guild_settings ADD COLUMN volume INTEGER NOT NULL DEFAULT 100",
+        'repeat_mode': "ALTER TABLE guild_settings ADD COLUMN repeat_mode TEXT NOT NULL DEFAULT 'off'",
         'language': "ALTER TABLE guild_settings ADD COLUMN language TEXT NOT NULL DEFAULT 'ru' CHECK(language IN ('ru','en'))",
     }
     for column, ddl in _migrations.items():
         if column not in existing_columns:
+            await _db.execute(ddl)
+
+    # Local playlists may have been created by v1 without a `file_name`
+    # column. Keep old rows playable by deriving a title-based fallback.
+    cur = await _db.execute("PRAGMA table_info(playlist_tracks)")
+    track_columns = {row[1] for row in await cur.fetchall()}
+    await cur.close()
+    track_migrations = {
+        'file_name': "ALTER TABLE playlist_tracks ADD COLUMN file_name TEXT",
+        'duration_sec': "ALTER TABLE playlist_tracks ADD COLUMN duration_sec INTEGER NOT NULL DEFAULT 0",
+    }
+    for column, ddl in track_migrations.items():
+        if column not in track_columns:
             await _db.execute(ddl)
 
     await _db.commit()

@@ -5,15 +5,25 @@ Cogs append queue items (see docs/QUEUE_CONTRACT.md) and call play_next().
 """
 import asyncio
 import datetime
+import logging
 import os
 import random
+import shlex
 
 import discord
 
 import config
 from utils.db import get_setting, set_setting
 from utils.i18n import get_lang, set_lang, t
-from utils.ytdl_source import YTDLSource
+from utils.local_library import (
+    list_local_tracks,
+    local_track_title,
+    probe_duration,
+    resolve_local_path,
+)
+from utils.ytdl_source import YTDLSource, get_watch_radio, _extract_video_id
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # Per-guild state (in-memory; playlists/settings persist in SQLite)
@@ -28,6 +38,8 @@ last_played_items = {}     # guild_id -> list[queue_item] (stack, max 10)
 repeat_states = {}         # guild_id -> 'off' | 'one' | 'all'
 volume_states = {}         # guild_id -> int (0-200, default 100) in-memory mirror
 autoplay_history = {}      # guild_id -> set[str] of URLs already autoplayed (avoid loops)
+local_autoplay_history = {}  # guild_id -> set[str] of local files already auto-played in the cycle
+playback_epoch = {}        # guild_id -> int; invalidates in-flight play_next after stop
 
 LAST_PLAYED_STACK_MAX = 10
 
@@ -37,6 +49,57 @@ def get_queue(bot, guild_id):
     if guild_id not in queues:
         queues[guild_id] = []
     return queues[guild_id]
+
+
+def invalidate_playback(guild_id: int) -> None:
+    """Invalidate any in-flight play_next work for a guild (after stop/leave)."""
+    playback_epoch[guild_id] = playback_epoch.get(guild_id, 0) + 1
+
+
+async def enqueue_items(bot, guild, items: list[dict]) -> str:
+    """Append items and start playback when idle.
+
+    When radio is emulated-paused (stopped + reinserted at queue head), new
+    tracks are placed in front of it, the pause flag is cleared and playback
+    starts. Otherwise the result is 'queued' while something is playing and
+    'started' when the queue was idle.
+    """
+    items = list(items)
+    if not items:
+        return 'empty'
+
+    guild_id = guild.id
+    queue = get_queue(bot, guild_id)
+    vc = guild.voice_client
+
+    if radio_pause_states.get(guild_id):
+        radio_pause_states[guild_id] = False
+        queue[0:0] = items
+        await play_next(bot, guild)
+        return 'started'
+
+    if vc and (vc.is_playing() or vc.is_paused()):
+        queue.extend(items)
+        return 'queued'
+
+    queue.extend(items)
+    await play_next(bot, guild)
+    return 'started'
+
+
+async def replace_queue_and_start(bot, guild, items: list[dict]) -> None:
+    """Replace the upcoming queue with items and start from the first one."""
+    guild_id = guild.id
+    queue = get_queue(bot, guild_id)
+    queue.clear()
+    queue.extend(items)
+    radio_pause_states[guild_id] = False
+
+    vc = guild.voice_client
+    if vc and (vc.is_playing() or vc.is_paused()):
+        vc.stop()
+    else:
+        await play_next(bot, guild)
 
 
 # --------------------------------------------------------------------------- #
@@ -63,12 +126,53 @@ async def set_volume(guild_id: int, level: int) -> None:
 
 def _safe_local_path(file_name: str) -> str:
     """Join a file name with MUSIC_FOLDER and guard against path traversal."""
-    base = os.path.basename(file_name)
-    full_path = os.path.realpath(os.path.join(config.MUSIC_FOLDER, base))
-    root = os.path.realpath(config.MUSIC_FOLDER)
-    if not full_path.startswith(root + os.sep) and full_path != root:
-        raise ValueError("Недопустимый путь к файлу")
-    return full_path
+    return resolve_local_path(file_name)
+
+
+_FFMPEG_HEADER_ALLOWLIST = {
+    'accept', 'accept-language', 'authorization', 'cookie', 'origin', 'referer',
+}
+
+
+def _stream_ffmpeg_options(data: dict, seek_to: int = 0) -> dict:
+    """Build FFmpeg options for an HTTP media URL from a yt-dlp info dict.
+
+    googlevideo CDN URLs can require the same User-Agent/Referer/Origin as the
+    yt-dlp extraction. Without them FFmpeg exits with code 1 (HTTP 403), which
+    is exactly the failure that is otherwise hidden by ``-loglevel quiet``.
+    """
+    base = config.FFMPEG_STREAM_OPTIONS
+    parts: list[str] = []
+    if seek_to > 0:
+        parts.extend(('-ss', str(seek_to)))
+
+    headers: dict[str, str] = {}
+    for fmt in data.get('requested_formats') or []:
+        headers.update(fmt.get('http_headers') or {})
+    headers.update(data.get('http_headers') or {})
+
+    user_agent = None
+    header_lines: list[str] = []
+    for key, value in headers.items():
+        if value is None:
+            continue
+        lower_key = str(key).lower()
+        clean_value = str(value).replace('\r', '').replace('\n', '')
+        if lower_key == 'user-agent':
+            user_agent = clean_value
+        elif lower_key in _FFMPEG_HEADER_ALLOWLIST:
+            header_lines.append(f'{key}: {clean_value}\r\n')
+
+    if user_agent:
+        parts.extend(('-user_agent', user_agent))
+    if header_lines:
+        parts.extend(('-headers', ''.join(header_lines)))
+    parts.extend(shlex.split(base.get('before_options', '')))
+
+    return {
+        'before_options': shlex.join(parts),
+        'options': base.get('options', ''),
+    }
 
 
 async def build_source(item: dict, guild_id: int, seek_to: int = 0):
@@ -88,8 +192,17 @@ async def build_source(item: dict, guild_id: int, seek_to: int = 0):
         return opts
 
     if item_type == 'YouTube':
-        data = await YTDLSource.extract_info(item['url'], loop=asyncio.get_event_loop(), download=False)
-        opts = _seek_options(config.FFMPEG_STREAM_OPTIONS, seek_to)
+        data = await YTDLSource.extract_info(item['url'], loop=asyncio.get_running_loop(), download=False)
+        if not data or not data.get('url'):
+            raise RuntimeError(f"Не удалось получить аудиопоток: {item.get('url')}")
+        logger.info(
+            "Resolved stream %r via %s/%s (%s)",
+            item.get('title'),
+            data.get('extractor_key') or data.get('extractor'),
+            data.get('format_id'),
+            data.get('protocol'),
+        )
+        opts = _stream_ffmpeg_options(data, seek_to=seek_to)
         source = discord.FFmpegPCMAudio(data['url'], **opts)
         wrapped = YTDLSource(source, data=data)
         wrapped.volume = volume
@@ -109,6 +222,8 @@ async def build_source(item: dict, guild_id: int, seek_to: int = 0):
         full_path = _safe_local_path(file_name)
         if not os.path.exists(full_path):
             raise FileNotFoundError(file_name)
+        if not item.get('duration_sec'):
+            item['duration_sec'] = await probe_duration(file_name)
         opts = _seek_options(config.FFMPEG_LOCAL_OPTIONS, seek_to)
         source = discord.FFmpegPCMAudio(full_path, **opts)
         item['source'] = discord.PCMVolumeTransformer(source, volume=volume)
@@ -127,26 +242,38 @@ async def skip_tracks(bot, guild, count: int) -> int:
 
     queue = get_queue(bot, guild_id)
     skipped = 0
-
     vc = guild.voice_client
-    if vc and (vc.is_playing() or vc.is_paused()):
-        # Current track counts as one skip.
-        count -= 1
-        skipped += 1
-        if radio_pause_states.get(guild_id):
-            radio_pause_states[guild_id] = False
-            if queue:
-                queue.pop(0)
-                skipped += 1
+    actually_playing = bool(vc and (vc.is_playing() or vc.is_paused()))
+    radio_paused = bool(radio_pause_states.get(guild_id))
 
-    # Remove the next (count-1) queued items.
-    to_remove = min(count, len(queue))
+    # Radio pause is emulated: the current station is at queue[0], while the
+    # voice client is already stopped. Count it as the current track.
+    if radio_paused:
+        radio_pause_states[guild_id] = False
+        if queue and queue[0].get('type') == 'Radio':
+            queue.pop(0)
+            skipped += 1
+            count -= 1
+        elif queue:
+            # Unknown queue head: let play_next decide instead of silently
+            # dropping a real upcoming track.
+            pass
+        else:
+            count -= 1
+    elif actually_playing:
+        # Current track counts as one skip.
+        skipped += 1
+        count -= 1
+
+    # Remove the next count queued items.
+    to_remove = min(max(count, 0), len(queue))
     if to_remove > 0:
         del queue[:to_remove]
         skipped += to_remove
 
-    # Stop what's playing (after-callback will call play_next).
-    if vc and (vc.is_playing() or vc.is_paused()):
+    # Stop what's playing (after-callback will call play_next). A paused radio
+    # has no pending after-callback, so advance directly.
+    if actually_playing:
         vc.stop()
     else:
         await play_next(bot, guild)
@@ -157,8 +284,9 @@ async def skip_tracks(bot, guild, count: int) -> int:
 async def seek_playback(bot, guild, seek_to: int) -> bool:
     """Seek the currently playing track to `seek_to` seconds.
 
-    Works by stopping the current source and re-playing it from the offset.
-    Returns False if the item cannot be seeked (radio, no source).
+    The current source is stopped and a lazy replay item is placed at the head
+    of the queue. The stop's after-callback then starts it through the normal
+    play_next path, avoiding two competing play_next calls.
     """
     guild_id = guild.id
     item = None
@@ -176,28 +304,30 @@ async def seek_playback(bot, guild, seek_to: int) -> bool:
         seek_to = max(0, duration - 1)
 
     vc = guild.voice_client
-    if not vc:
+    if not vc or not (vc.is_playing() or vc.is_paused()):
         return False
 
-    # Build a fresh source from the offset and replay it.
+    # Build a fresh source from the offset via the normal queue path.
     fresh_item = dict(item)
     fresh_item.pop('source', None)
-    try:
-        await build_source(fresh_item, guild_id, seek_to=seek_to)
-    except Exception:
-        return False
+    fresh_item['_seek_to'] = seek_to
 
     playback_timers[guild_id] = seek_to
-    vc.stop()
+    radio_pause_states[guild_id] = False
 
-    def _after(_exc):
-        asyncio.run_coroutine_threadsafe(play_next(bot, guild), bot.loop)
+    queue = get_queue(bot, guild_id)
+    # For repeat-one the current item is already at queue[0]. Replace that
+    # queue entry instead of inserting a duplicate that would never finish.
+    if repeat_states.get(guild_id) == 'one' and queue and queue[0] is item:
+        queue[0] = fresh_item
+    else:
+        queue.insert(0, fresh_item)
 
-    vc.play(fresh_item['source'], after=_after)
-
-    # Keep the stack entry in sync so later skips refer to the fresh item.
+    # play_next will append the replayed item to the history stack again.
     if stack:
-        stack[-1] = fresh_item
+        stack.pop()
+
+    vc.stop()
     return True
 
 
@@ -224,23 +354,95 @@ def set_chain_play(guild_id: int, enabled: bool) -> None:
     # Persisted asynchronously via cogs/autoplay.py — keep this sync helper stateless.
 
 
-async def get_autoplay_track(bot, guild_id: int, last_item: dict) -> dict | None:
-    """Find a related YouTube track for chain-play.
+def _yt_watch_url(video_id: str) -> str:
+    """Build a canonical youtube watch URL from a video id."""
+    return f"https://www.youtube.com/watch?v={video_id}"
 
-    Only triggers for YouTube items. Returns a queue item dict with source=None
-    (built lazily), or None when nothing can be found.
+
+def _remember_autoplay(history: set, key: str) -> None:
+    """Remember an auto-played key while keeping the history bounded."""
+    history.add(key)
+    if len(history) > 30:
+        history_copy = set(list(history)[-15:])
+        history.clear()
+        history.update(history_copy)
+
+
+async def _autoplay_via_ytmusic(bot, last_item: dict, history: set, last_url: str | None) -> dict | None:
+    """Primary strategy: YouTube Music Radio (get_watch_playlist).
+
+    Uses audio-feature-based recommendations instead of text search, which
+    avoids the "covers of the same song" loop that ytsearch:"<title> mix"
+    falls into. Returns None on any failure so the caller can fall back.
     """
-    if last_item.get('type') != 'YouTube':
+    video_id = _extract_video_id(last_item.get('url') or '')
+    if not video_id:
+        # Try to recover the id from the title via a single-result search.
+        try:
+            found = await YTDLSource.search(last_item.get('title') or '', loop=bot.loop)
+        except Exception:
+            found = []
+        if found:
+            video_id = _extract_video_id(found[0].get('webpage_url') or '')
+
+    if not video_id:
         return None
 
+    radio = await get_watch_radio(video_id, loop=bot.loop)
+    if not radio:
+        return None
+
+    # Index 0 is the source track itself; the rest are recommendations.
+    candidates: list[dict] = []
+    for t in radio[1:]:
+        vid = t.get('videoId')
+        if not vid or vid == video_id:
+            continue
+        watch_url = _yt_watch_url(vid)
+        if last_url and watch_url == last_url:
+            continue
+        if watch_url in history:
+            continue
+        candidates.append(t)
+
+    # If everything was already played, relax: take the full radio tail
+    # (minus the source track) so the chain can still advance.
+    if not candidates:
+        candidates = [t for t in radio[1:] if t.get('videoId')]
+
+    if not candidates:
+        return None
+
+    # Prefer variety: random pick from the top 8 of the radio tail.
+    pool = candidates[:8] if len(candidates) > 8 else candidates
+    selected = random.choice(pool)
+    vid = selected.get('videoId')
+    watch_url = _yt_watch_url(vid)
+    _remember_autoplay(history, watch_url)
+
+    title = selected.get('title') or 'Неизвестный трек'
+    artists = selected.get('artists')
+    if artists:
+        title = f"{artists} — {title}"
+
+    return {
+        'source': None,
+        'title': title,
+        'url': watch_url,
+        'thumbnail': selected.get('thumbnail'),
+        'duration_sec': int(selected.get('duration_sec') or 0),
+        'user_mention': '🤖 Авто-DJ (YT Music)',
+        'type': 'YouTube',
+        'channel': None,
+    }
+
+
+async def _autoplay_via_ytsearch(bot, last_item: dict, history: set, last_url: str | None) -> dict | None:
+    """Fallback strategy: ytsearch-based "mix" query (the previous behaviour)."""
     last_title = last_item.get('title')
     if not last_title:
         return None
 
-    history = autoplay_history.setdefault(guild_id, set())
-    last_url = last_item.get('url')
-
-    # Try several query strategies to find genuinely different tracks.
     queries = [f"{last_title} mix", last_title]
     tracks: list[dict] = []
     for query in queries:
@@ -254,7 +456,6 @@ async def get_autoplay_track(bot, guild_id: int, last_item: dict) -> dict | None
     if not tracks:
         return None
 
-    # Candidate pool: different URL, not autoplayed before.
     candidates = []
     for entry in tracks:
         entry_url = entry.get('webpage_url')
@@ -266,25 +467,17 @@ async def get_autoplay_track(bot, guild_id: int, last_item: dict) -> dict | None
             continue
         candidates.append(entry)
 
-    # If everything was already played, relax: allow any track (memory
-    # will only hold the last 15 anyway).
     if not candidates:
         candidates = tracks
 
-    # Pick a random one of the top candidates so the chain does not
-    # deterministically loop over the same playlist order.
     pool = [c for c in candidates if c.get('webpage_url')]
     if not pool:
         return None
 
     selected = random.choice(pool[:5])
-
     selected_url = selected.get('webpage_url')
     if selected_url:
-        history.add(selected_url)
-        # Keep history bounded
-        if len(history) > 30:
-            autoplay_history[guild_id] = set(list(history)[-15:])
+        _remember_autoplay(history, selected_url)
 
     return {
         'source': None,
@@ -296,6 +489,89 @@ async def get_autoplay_track(bot, guild_id: int, last_item: dict) -> dict | None
         'type': 'YouTube',
         'channel': None,
     }
+
+
+async def _autoplay_via_library(last_item: dict, history: set) -> dict | None:
+    """Pick a random unplayed local track; start a fresh cycle when exhausted."""
+    files = list_local_tracks()
+    if not files:
+        return None
+
+    current = last_item.get('file_name')
+    if not current and last_item.get('type') == 'Local' and last_item.get('title'):
+        # Backwards compatibility with old queue items that used title as name.
+        current = last_item['title']
+
+    candidates = [
+        track for track in files
+        if track != current and track not in history
+    ]
+    if not candidates:
+        # The whole library has already been auto-played in this cycle. Reset
+        # only the local history and start a new random cycle.
+        history.clear()
+        candidates = [track for track in files if track != current]
+    if not candidates:
+        return None
+
+    selected = random.choice(candidates)
+    _remember_autoplay(history, selected)
+    return {
+        'source': None,
+        'title': local_track_title(selected)[:100],
+        'file_name': selected,
+        'thumbnail': None,
+        'duration_sec': 0,
+        'user_mention': '🤖 Авто-DJ (библиотека)',
+        'type': 'Local',
+        'channel': None,
+    }
+
+
+async def get_autoplay_track(bot, guild_id: int, last_item: dict) -> dict | None:
+    """Find a related track for chain-play.
+
+    YouTube items use YT Music Radio (falling back to ytsearch), local items
+    pick an unplayed track from MUSIC_FOLDER. Radio is endless and never needs
+    auto-play. Returns a queue item dict with source=None, or None.
+
+    Strategy (in order):
+      1. YouTube Music Radio (ytmusicapi.get_watch_playlist) — audio-feature
+         based recommendations, avoids the "covers of the same song" loop.
+      2. ytsearch:"<title> mix" — text-based fallback when ytmusicapi is
+         unavailable or returns nothing.
+    Both strategies respect the per-guild autoplay history to avoid loops.
+    """
+    item_type = last_item.get('type')
+    history = autoplay_history.setdefault(guild_id, set())
+
+    if item_type == 'Local':
+        try:
+            local_history = local_autoplay_history.setdefault(guild_id, set())
+            return await _autoplay_via_library(last_item, local_history)
+        except Exception as e:
+            logger.warning("chain-play (local library) failed: %s", e)
+            return None
+
+    if item_type != 'YouTube':
+        return None
+
+    last_url = last_item.get('url')
+
+    # 1) YT Music Radio
+    try:
+        item = await _autoplay_via_ytmusic(bot, last_item, history, last_url)
+        if item is not None:
+            return item
+    except Exception as e:
+        print(f"chain-play (ytmusic) failed, falling back to ytsearch: {e}")
+
+    # 2) ytsearch fallback
+    try:
+        return await _autoplay_via_ytsearch(bot, last_item, history, last_url)
+    except Exception as e:
+        print(f"chain-play (ytsearch) failed: {e}")
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -425,8 +701,28 @@ async def update_player_status(message, item, guild):
 # Next-track orchestration
 # --------------------------------------------------------------------------- #
 
+async def _show_idle_panel(bot, guild, guild_id: int) -> None:
+    """Reset the timer and show the post-queue control panel when appropriate."""
+    playback_timers[guild_id] = 0
+    if last_played_items.get(guild_id):
+        channel = item_channel_for(guild_id)
+        if channel and not last_player_messages.get(guild_id):
+            try:
+                embed = discord.Embed(
+                    title="🎵 Очередь закончилась",
+                    description="Используйте кнопки, чтобы продолжить:",
+                    color=discord.Color.darker_gray(),
+                )
+                view = IdlePlayerView(bot, guild_id)
+                msg = await channel.send(embed=embed, view=view)
+                last_player_messages[guild_id] = msg
+            except Exception:
+                pass
+
+
 async def play_next(bot, guild):
     guild_id = guild.id
+    epoch = playback_epoch.get(guild_id, 0)
 
     # Lazily load persisted settings (chain_play / volume / repeat_mode)
     # on first use so autoplay works right after bot startup.
@@ -460,82 +756,115 @@ async def play_next(bot, guild):
                 autoplay_item['channel'] = item_channel_for(guild_id)
                 queue.append(autoplay_item)
             else:
-                playback_timers[guild_id] = 0
+                await _show_idle_panel(bot, guild, guild_id)
                 return
 
     if not queue:
-        playback_timers[guild_id] = 0
-        # Idle panel: when the queue ends (something actually played),
-        # show a small control menu so users can keep controlling the bot.
-        if last_played_items.get(guild_id):
-            channel = item_channel_for(guild_id)
-            if channel and not last_player_messages.get(guild_id):
-                try:
-                    embed = discord.Embed(
-                        title="🎵 Очередь закончилась",
-                        description="Используйте кнопки, чтобы продолжить:",
-                        color=discord.Color.darker_gray(),
-                    )
-                    view = IdlePlayerView(bot, guild_id)
-                    msg = await channel.send(embed=embed, view=view)
-                    last_player_messages[guild_id] = msg
-                except Exception:
-                    pass
+        await _show_idle_panel(bot, guild, guild_id)
         return
-
-    item = queue.pop(0)
-    playback_timers[guild_id] = 0
-
-    # Track the last played item (stack for the Previous button).
-    last_played_items.setdefault(guild_id, []).append(item)
-    if len(last_played_items[guild_id]) > LAST_PLAYED_STACK_MAX:
-        last_played_items[guild_id].pop(0)
-    last_played_titles[guild_id] = item['title']
 
     voice_client = guild.voice_client
-    if not voice_client:
+    if not voice_client or not voice_client.is_connected():
+        # Keep the queue intact: the user may reconnect and /play / queue
+        # operations will start it again.
         return
 
-    # Apply repeat after popping (so the popped item is re-enqueued while playing).
-    # The source of a finished item is exhausted — reset it so it is rebuilt lazily.
-    repeat_mode = repeat_states.get(guild_id, 'off')
-    if item.get('type') != 'Radio':
-        if repeat_mode == 'one':
-            item.pop('source', None)
-            queue.insert(0, item)
-        elif repeat_mode == 'all':
-            item.pop('source', None)
-            queue.append(item)
+    # Iterate instead of recursing: a queue of broken items must neither lose
+    # the following tracks nor hit Python's recursion limit.
+    while queue:
+        item = queue.pop(0)
+        seek_to = int(item.pop('_seek_to', 0) or 0)
+        playback_timers[guild_id] = 0
 
-    # --- Lazy source build ------------------------------------------------ #
-    if item.get('source') is None:
-        try:
-            await build_source(item, guild_id)
-        except Exception:
-            # Skip broken item and continue with the next one.
-            await play_next(bot, guild)
+        # --- Lazy source build -------------------------------------------- #
+        if item.get('source') is None:
+            try:
+                await build_source(item, guild_id, seek_to=seek_to)
+            except Exception as e:
+                logger.warning(
+                    "Skipping broken queue item %r: %s", item.get('title'), e
+                )
+                continue
+
+        source = item.get('source')
+        if source is None:
+            continue
+
+        # Voice can disappear while a stream is being extracted (which may
+        # take several seconds). Preserve the item instead of dropping it.
+        if not voice_client.is_connected():
+            if playback_epoch.get(guild_id, 0) == epoch:
+                queue.insert(0, item)
+            logger.warning(
+                "Voice disconnected before %r started; returning it to the queue",
+                item.get('title'),
+            )
             return
 
-    source = item['source']
-    if source is None:
-        await play_next(bot, guild)
+        def _after(error, title=item.get('title')):
+            if error is not None:
+                logger.warning(
+                    "Playback ended with an error for %r: %s", title, error
+                )
+            asyncio.run_coroutine_threadsafe(play_next(bot, guild), bot.loop)
+
+        try:
+            voice_client.play(source, after=_after)
+        except Exception as e:
+            cleanup = getattr(source, 'cleanup', None)
+            if callable(cleanup):
+                try:
+                    cleanup()
+                except Exception:
+                    pass
+            if (
+                not voice_client.is_connected()
+                or 'not connected to voice' in str(e).lower()
+            ):
+                if playback_epoch.get(guild_id, 0) == epoch:
+                    queue.insert(0, item)
+                logger.warning(
+                    "Voice disconnected before %r started; returning it to the queue",
+                    item.get('title'),
+                )
+                return
+            logger.warning(
+                "Could not play queue item %r: %s", item.get('title'), e
+            )
+            continue
+
+        # Apply repeat only after the source was built and playback started.
+        # The queued copy is lazy, so every repeat rebuilds a fresh stream.
+        repeat_mode = repeat_states.get(guild_id, 'off')
+        if item.get('type') != 'Radio' and repeat_mode in ('one', 'all'):
+            replay_item = dict(item)
+            replay_item['source'] = None
+            replay_item.pop('_seek_to', None)
+            if repeat_mode == 'one':
+                queue.insert(0, replay_item)
+            else:
+                queue.append(replay_item)
+
+        # Track the last played item (stack for the Previous button).
+        stack = last_played_items.setdefault(guild_id, [])
+        stack.append(item)
+        if len(stack) > LAST_PLAYED_STACK_MAX:
+            stack.pop(0)
+        last_played_titles[guild_id] = item['title']
+
+        channel = item.get('channel')
+        if channel:
+            try:
+                embed = get_universal_embed(item, guild, 0)
+                view = UniversalPlayerView(bot, guild_id, item)
+                msg = await channel.send(embed=embed, view=view)
+                last_player_messages[guild_id] = msg
+                bot.loop.create_task(update_player_status(msg, item, guild))
+            except Exception:
+                pass
         return
 
-    def _after(_exc):
-        asyncio.run_coroutine_threadsafe(play_next(bot, guild), bot.loop)
-
-    voice_client.play(source, after=_after)
-
-    channel = item.get('channel')
-    if channel:
-        try:
-            embed = get_universal_embed(item, guild, 0)
-            view = UniversalPlayerView(bot, guild_id, item)
-            msg = await channel.send(embed=embed, view=view)
-            last_player_messages[guild_id] = msg
-            bot.loop.create_task(update_player_status(msg, item, guild))
-        except Exception:
-            pass
+    await _show_idle_panel(bot, guild, guild_id)
 
 
 def item_channel_for(guild_id: int):
@@ -690,7 +1019,7 @@ class UniversalPlayerView(discord.ui.View):
         lang = get_lang(self.guild_id)
         label_map = {
             'Очередь': t(lang, 'btn_queue'),
-            'Плейлисты': t(lang, 'btn_playlists'),
+            'Добавить в плейлист': t(lang, 'btn_add_playlist'),
             'Перемотка': t(lang, 'btn_seek'),
             'Skip N': t(lang, 'btn_skipn'),
             'Громкость': t(lang, 'btn_volume'),
@@ -881,83 +1210,32 @@ class UniversalPlayerView(discord.ui.View):
         embed = view.build_embed()
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
-    @discord.ui.button(emoji="📋", style=discord.ButtonStyle.primary, label="Плейлисты", row=1)
-    async def show_playlists(self, interaction: discord.Interaction, button: discord.ui.Button):
-        from cogs.playlists import PlaylistSelectView
+    @discord.ui.button(emoji="➕", style=discord.ButtonStyle.primary, label="Добавить в плейлист", row=1)
+    async def add_to_playlist(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Save the currently playing track into a server playlist."""
+        if not interaction.response.is_done():
+            await interaction.response.defer()
 
         try:
             playlists = await list_guild_playlists(self.guild_id)
         except Exception:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "❌ Не удалось загрузить плейлисты.", ephemeral=True
             )
 
         if not playlists:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "📭 У сервера ещё нет плейлистов. Создайте через `/playlist create`.",
                 ephemeral=True,
             )
 
-        view = PlaylistSelectView(playlists, interaction.user)
-        if not interaction.response.is_done():
-            await interaction.response.defer()
-        msg = await interaction.followup.send(
-            "📋 Выберите плейлист:", view=view, ephemeral=True
+        from cogs.playlists import PlaylistSelectView
+        view = PlaylistSelectView(playlists, interaction.user, self.item)
+        await interaction.followup.send(
+            "📋 В какой плейлист добавить трек?",
+            view=view,
+            ephemeral=True,
         )
-        await view.wait()
-
-        if view.selected_name is None:
-            try:
-                await msg.edit(content="⏰ Время выбора истекло.", view=None)
-            except Exception:
-                pass
-            return
-
-        try:
-            tracks = await get_playlist_tracks_for(self.guild_id, view.selected_name)
-        except Exception:
-            return
-
-        if not tracks:
-            return await msg.edit(
-                content=f"📭 Плейлист `{view.selected_name}` пуст.",
-                view=None,
-            )
-
-        queue = get_queue(self.bot, self.guild_id)
-        for track in tracks:
-            queue.append({
-                'source': None,
-                'title': track['title'],
-                'url': (track['url'] or None)
-                       if track['source_type'] in ('YouTube', 'Radio') else None,
-                'file_name': track['file_name'] if track['source_type'] == 'Local' else None,
-                'thumbnail': None,
-                'duration_sec': int(track['duration_sec'] or 0),
-                'user_mention': interaction.user.mention,
-                'type': track['source_type'],
-                'channel': interaction.channel,
-            })
-
-        vc = interaction.guild.voice_client
-        if vc and (vc.is_playing() or vc.is_paused()):
-            await msg.edit(
-                content=f"📋 Плейлист **{view.selected_name}** добавлен в очередь ({len(tracks)} треков).",
-                view=None,
-            )
-        else:
-            if vc is None:
-                # Не в голосовом канале — только заполняем очередь.
-                await msg.edit(
-                    content=f"📋 Плейлист **{view.selected_name}** поставлен в очередь ({len(tracks)} треков), но бот не в канале.",
-                    view=None,
-                )
-                return
-            await msg.edit(
-                content=f"📋 Играет плейлист **{view.selected_name}** ({len(tracks)} треков).",
-                view=None,
-            )
-            await play_next(self.bot, interaction.guild)
 
     @discord.ui.button(emoji="🔊", style=discord.ButtonStyle.secondary, label="Громкость", row=2)
     async def volume(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1028,6 +1306,7 @@ class UniversalPlayerView(discord.ui.View):
 
         vc = interaction.guild.voice_client
         if vc:
+            invalidate_playback(self.guild_id)
             get_queue(self.bot, self.guild_id).clear()
             playback_timers[self.guild_id] = 0
             radio_pause_states[self.guild_id] = False
@@ -1078,14 +1357,18 @@ class IdlePlayerView(discord.ui.View):
         status = "✅ **включён**" if new_state else "⏹ **выключен**"
         msg_text = f"🔗 Режим «По цепочке» {status}."
 
-        if new_state and last_item and last_item.get('type') == 'YouTube':
+        if new_state and last_item and last_item.get('type') in ('YouTube', 'Local'):
             autoplay_item = await get_autoplay_track(self.bot, guild_id, last_item)
             if autoplay_item:
                 queue = get_queue(self.bot, guild_id)
                 autoplay_item['channel'] = item_channel_for(guild_id)
                 queue.append(autoplay_item)
                 await play_next(self.bot, interaction.guild)
-                msg_text += " 🎶 Подобрал похожий трек!"
+                msg_text += (
+                    " 🎶 Подобрал похожий трек!"
+                    if last_item.get('type') == 'YouTube'
+                    else " 🎲 Включил случайный трек из библиотеки!"
+                )
 
         await interaction.followup.send(msg_text, ephemeral=True)
 
@@ -1119,6 +1402,7 @@ class IdlePlayerView(discord.ui.View):
 
         vc = interaction.guild.voice_client
         if vc:
+            invalidate_playback(self.guild_id)
             get_queue(self.bot, self.guild_id).clear()
             playback_timers[self.guild_id] = 0
             radio_pause_states[self.guild_id] = False
@@ -1146,11 +1430,6 @@ class IdlePlayerView(discord.ui.View):
 async def list_guild_playlists(guild_id: int):
     from utils.db import list_playlists
     return await list_playlists(guild_id)
-
-
-async def get_playlist_tracks_for(guild_id: int, name: str):
-    from utils.db import get_playlist_tracks
-    return await get_playlist_tracks(guild_id, name)
 
 
 async def load_guild_state(guild_id: int) -> None:
@@ -1181,6 +1460,10 @@ async def show_menu(interaction: discord.Interaction, bot) -> None:
             t(lang, 'menu_no_vc'), ephemeral=True
         )
 
+    # Acknowledge the slash command first. Every branch below must finish with
+    # a followup response, otherwise Discord leaves `/menu` stuck in "thinking".
+    await interaction.response.defer()
+
     # Reuse the current item (or a placehold embed) and the player view.
     last_stack = last_played_items.get(guild_id, [])
     current_item = last_stack[-1] if last_stack else None
@@ -1191,8 +1474,14 @@ async def show_menu(interaction: discord.Interaction, bot) -> None:
             current_item.pop('source', None)
 
     if current_item is None:
-        # Nothing played yet, but bot is in voice: show the idle panel.
-        await interaction.response.defer()
+        # Nothing played yet, but bot is in voice: replace the old panel with
+        # an idle one so `/menu` always visibly does something.
+        existing = last_player_messages.pop(guild_id, None)
+        if existing is not None:
+            try:
+                await existing.delete()
+            except Exception:
+                pass
         idle_view = IdlePlayerView(bot, guild_id)
         msg = await interaction.followup.send(
             t(lang, 'menu_nothing'),
@@ -1201,23 +1490,15 @@ async def show_menu(interaction: discord.Interaction, bot) -> None:
         last_player_messages[guild_id] = msg
         return
 
-    await interaction.response.defer()  # NOT ephemeral → followup can be public
-
-    # Reuse the existing panel message if present (edit instead of duplicate).
-    existing = last_player_messages.get(guild_id)
+    # Replace an existing panel with a fresh message. The old implementation
+    # deferred the interaction and only edited the old message, which left the
+    # `/menu` interaction unanswered in Discord.
+    existing = last_player_messages.pop(guild_id, None)
     if existing is not None:
         try:
-            await existing.edit(
-                content=t(lang, 'menu_shown'),
-                embed=get_universal_embed(
-                    current_item, interaction.guild, playback_timers.get(guild_id, 0)
-                ),
-                view=UniversalPlayerView(bot, guild_id, current_item),
-            )
-            return
+            await existing.delete()
         except Exception:
-            # fall through to creating a fresh panel
-            del last_player_messages[guild_id]
+            pass
 
     embed = get_universal_embed(current_item, interaction.guild, playback_timers.get(guild_id, 0))
     view = UniversalPlayerView(bot, guild_id, current_item)

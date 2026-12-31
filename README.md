@@ -20,7 +20,8 @@
 ## 📦 Quick Start / Быстрый старт
 
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
 Create a `.env` file:
@@ -32,13 +33,13 @@ MUSIC_FOLDER=./music_library
 
 ## ✨ Highlights
 
-- 🎬 YouTube search & streaming (yt-dlp)
+- 🎬 YouTube search & streaming through current yt-dlp with JS runtime support
 - 📻 Internet radio (radio-browser.info)
-- 📁 Local audio library
+- 📁 Local audio library (nested folders, search, play-all, shuffle)
 - 📋 Persistent server playlists (SQLite)
 - 🔗 Chain-play (autoplay) mode
 - 🔊 Auto volume leveling (`dynaudnorm`) + `/volume`
-- 🎛 Smart interactive player (9 buttons)
+- 🎛 Smart interactive player (13 buttons)
 - 🖥 Docker with healthcheck & watchdog
 
 ## 📖 Full documentation

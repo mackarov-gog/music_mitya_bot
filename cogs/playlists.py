@@ -2,10 +2,22 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 import datetime
+import os
+import random
 from utils import db
-from utils.i18n import desc_localizations
 from utils.ytdl_source import YTDLSource
-from utils.music_player import get_queue, play_next
+from utils.local_library import (
+    is_supported_audio,
+    list_local_tracks,
+    local_track_title,
+    normalize_track_path,
+    resolve_local_path,
+)
+from utils.music_player import (
+    enqueue_items,
+    load_guild_state,
+    replace_queue_and_start,
+)
 
 # --------------------------------------------------------------------------- #
 # Modals
@@ -100,9 +112,22 @@ class AddTrackModal(discord.ui.Modal, title="🍕 Добавить трек в �
             return
 
         entry = tracks[view.index]
-        await self._store_track(interaction, name, entry, entry.get('webpage_url'))
+        stored = await self._store_track(
+            interaction, name, entry, entry.get('webpage_url'), notify=False
+        )
+        try:
+            if stored:
+                content = (
+                    f"➕ В плейлист **{name}**: "
+                    f"**{entry.get('title') or 'Неизвестный трек'}**"
+                )
+            else:
+                content = f"❌ Плейлист **{name}** не найден."
+            await msg.edit(content=content, view=None)
+        except Exception:
+            pass
 
-    async def _store_track(self, interaction, name, info, url):
+    async def _store_track(self, interaction, name, info, url, *, notify: bool = True):
         ok = await db.add_track(
             interaction.guild.id,
             name,
@@ -112,6 +137,8 @@ class AddTrackModal(discord.ui.Modal, title="🍕 Добавить трек в �
             duration_sec=int(info.get('duration') or 0),
             added_by=interaction.user.mention,
         )
+        if not notify:
+            return ok
         if ok:
             await interaction.followup.send(
                 f"➕ В плейлист **{name}**: **{info.get('title')}**", ephemeral=True
@@ -120,6 +147,7 @@ class AddTrackModal(discord.ui.Modal, title="🍕 Добавить трек в �
             await interaction.followup.send(
                 f"❌ Плейлист **{name}** не найден.", ephemeral=True
             )
+        return ok
 
 
 class RemoveTrackModal(discord.ui.Modal, title="🗑 Удалить трек"):
@@ -172,8 +200,8 @@ class PlaylistPickerView(discord.ui.View):
         self.playlists = playlists
 
         options = [
-            discord.SelectOption(label=pl['name'][:80], value=pl['name'][:80])
-            for pl in playlists[:25]
+            discord.SelectOption(label=pl['name'][:100], value=str(index))
+            for index, pl in enumerate(playlists[:25])
         ]
         select = discord.ui.Select(
             placeholder="Выберите плейлист...",
@@ -192,7 +220,13 @@ class PlaylistPickerView(discord.ui.View):
             return await interaction.response.send_message(
                 "❌ Это не ваш выбор!", ephemeral=True
             )
-        name = interaction.data["values"][0]
+        try:
+            name = self.playlists[int(interaction.data["values"][0])]['name']
+        except (KeyError, IndexError, ValueError):
+            return await interaction.response.send_message(
+                "❌ Не удалось выбрать плейлист. Откройте меню заново.",
+                ephemeral=True,
+            )
         await self._route(interaction, name)
 
     async def back_callback(self, interaction: discord.Interaction):
@@ -219,6 +253,66 @@ class PlaylistPickerView(discord.ui.View):
                 f"🗑 Точно удалить плейлист **{name}**?",
                 view=confirm,
                 ephemeral=True,
+            )
+
+
+class PlaylistSelectView(discord.ui.View):
+    """Select a guild playlist and save the given track into it.
+
+    Used by the universal player button «Добавить в плейлист».
+    """
+
+    def __init__(self, playlists: list[dict], user, item: dict):
+        super().__init__(timeout=120)
+        self.user = user
+        self.item = item
+        self.playlists = playlists
+
+        options = [
+            discord.SelectOption(label=pl['name'][:100], value=str(index))
+            for index, pl in enumerate(playlists[:25])
+        ]
+        select = discord.ui.Select(
+            placeholder="Выберите плейлист...",
+            options=options,
+            row=0,
+        )
+        select.callback = self.select_callback
+        self.add_item(select)
+
+    async def select_callback(self, interaction: discord.Interaction):
+        if interaction.user != self.user:
+            return await interaction.response.send_message(
+                "❌ Это не ваша панель!", ephemeral=True
+            )
+        try:
+            name = self.playlists[int(interaction.data["values"][0])]['name']
+        except (KeyError, IndexError, ValueError):
+            return await interaction.response.edit_message(
+                content="❌ Не удалось выбрать плейлист. Откройте меню заново.",
+                view=None,
+            )
+        item = self.item
+
+        ok = await db.add_track(
+            interaction.guild.id,
+            name,
+            title=(item.get('title') or 'Неизвестный трек')[:100],
+            url=item.get('url') if item.get('type') in ('YouTube', 'Radio') else None,
+            file_name=item.get('file_name') if item.get('type') == 'Local' else None,
+            source_type=item.get('type') or 'YouTube',
+            duration_sec=int(item.get('duration_sec') or 0),
+            added_by=interaction.user.mention,
+        )
+        if ok:
+            await interaction.response.edit_message(
+                content=f"➕ В плейлист **{name}** добавлено: **{(item.get('title') or 'Неизвестный трек')[:100]}**",
+                view=None,
+            )
+        else:
+            await interaction.response.edit_message(
+                content=f"❌ Плейлист **{name}** не найден.",
+                view=None,
             )
 
 
@@ -259,7 +353,7 @@ class ConfirmDeleteView(discord.ui.View):
 # --------------------------------------------------------------------------- #
 
 class TrackListPaginationView(discord.ui.View):
-    """Shows tracks of a playlist with pagination and admin actions."""
+    """Shows playlist tracks with pagination, quick play/shuffle and remove."""
 
     PAGE_SIZE = 10
 
@@ -270,6 +364,8 @@ class TrackListPaginationView(discord.ui.View):
         self.playlist_name = playlist_name
         self.items = items
         self.page = 0
+        self.track_select: discord.ui.Select | None = None
+        self._build_select()
         self._refresh_buttons()
 
     @property
@@ -280,13 +376,59 @@ class TrackListPaginationView(discord.ui.View):
         self.prev.disabled = self.page <= 0
         self.next.disabled = self.page >= self.pages - 1
 
+    def _build_select(self):
+        """(Re)build the per-page track select so its values match positions."""
+        if self.track_select is not None:
+            self.remove_item(self.track_select)
+        start = self.page * self.PAGE_SIZE
+        chunk = self.items[start:start + self.PAGE_SIZE]
+        options = []
+        for item in chunk:
+            title = (item.get('title') or 'Неизвестный трек')[:80]
+            duration = int(item.get('duration_sec') or 0)
+            options.append(discord.SelectOption(
+                label=f"#{item.get('position', 0)} · {title}",
+                value=str(item.get('position', 0)),
+                description=(
+                    str(datetime.timedelta(seconds=duration))
+                    if duration else "без длительности"
+                ),
+            ))
+        select = discord.ui.Select(
+            placeholder="▶️ Запустить плейлист с выбранного трека...",
+            options=options,
+            row=0,
+        )
+        select.callback = self.select_track
+        self.track_select = select
+        self.add_item(select)
+
+    async def select_track(self, interaction: discord.Interaction):
+        if interaction.user != self.user:
+            return await interaction.response.send_message("❌ Не ваша панель!", ephemeral=True)
+        try:
+            position = int(self.track_select.values[0])
+        except (AttributeError, IndexError, ValueError):
+            return await interaction.response.send_message(
+                "❌ Не удалось выбрать трек. Откройте список заново.", ephemeral=True
+            )
+        await interaction.response.defer()
+        await self.cog._play_playlist(
+            interaction, self.playlist_name, position=position, append=False
+        )
+
     def build_embed(self) -> discord.Embed:
         start = self.page * self.PAGE_SIZE
         chunk = self.items[start:start + self.PAGE_SIZE]
         lines = []
         for item in chunk:
             dur = str(datetime.timedelta(seconds=int(item.get('duration_sec') or 0)))
-            lines.append(f"`{item.get('position', 0):>3}`. **{item['title'][:55]}** — {dur}")
+            icons = {'YouTube': '📺', 'Radio': '📻', 'Local': '📁'}
+            icon = icons.get(item.get('source_type'), '🎵')
+            lines.append(
+                f"`{item.get('position', 0):>3}`. {icon} "
+                f"**{item['title'][:55]}** — {dur}"
+            )
 
         embed = discord.Embed(
             title=f"📋 Плейлист **{self.playlist_name}**",
@@ -298,32 +440,52 @@ class TrackListPaginationView(discord.ui.View):
         )
         return embed
 
-    @discord.ui.button(emoji="◀️", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
     async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.user:
             return await interaction.response.send_message("❌ Не ваша панель!", ephemeral=True)
         if self.page > 0:
             self.page -= 1
         self._refresh_buttons()
+        self._build_select()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(emoji="▶️", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
     async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.user:
             return await interaction.response.send_message("❌ Не ваша панель!", ephemeral=True)
         if self.page < self.pages - 1:
             self.page += 1
         self._refresh_buttons()
+        self._build_select()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(emoji="🗑", label="Удалить №", style=discord.ButtonStyle.danger, row=1)
+    @discord.ui.button(emoji="▶️", label="Играть всё", style=discord.ButtonStyle.success, row=1)
+    async def play_all(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user != self.user:
+            return await interaction.response.send_message("❌ Не ваша панель!", ephemeral=True)
+        await interaction.response.defer()
+        await self.cog._play_playlist(
+            interaction, self.playlist_name, position=0, append=False
+        )
+
+    @discord.ui.button(emoji="🔀", label="Перемешать", style=discord.ButtonStyle.primary, row=1)
+    async def shuffle_play(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user != self.user:
+            return await interaction.response.send_message("❌ Не ваша панель!", ephemeral=True)
+        await interaction.response.defer()
+        await self.cog._play_playlist(
+            interaction, self.playlist_name, position=0, append=False, shuffle=True
+        )
+
+    @discord.ui.button(emoji="🗑", label="Удалить №", style=discord.ButtonStyle.danger, row=2)
     async def remove(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.user:
             return await interaction.response.send_message("❌ Не ваша панель!", ephemeral=True)
         modal = RemoveTrackModal(self.cog, self.playlist_name)
         await interaction.response.send_modal(modal)
 
-    @discord.ui.button(emoji="🚪", label="Назад", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(emoji="🚪", label="Назад", style=discord.ButtonStyle.secondary, row=2)
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.user:
             return await interaction.response.send_message("❌ Не ваша панель!", ephemeral=True)
@@ -359,7 +521,11 @@ class PlaylistMenuView(discord.ui.View):
         else:
             lines = []
             for pl in playlists[:10]:
-                lines.append(f"• **{pl['name']}**")
+                try:
+                    tracks_count = len(await db.get_playlist_tracks(guild_id, pl['name']))
+                except Exception:
+                    tracks_count = 0
+                lines.append(f"• **{pl['name']}** — {tracks_count} треков")
             desc = "\n".join(lines)
             if len(playlists) > 10:
                 desc += f"\n*...и ещё {len(playlists) - 10}*"
@@ -455,6 +621,23 @@ class PlaylistCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    async def playlist_name_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest this server's playlists for all playlist_* commands."""
+        try:
+            playlists = await db.list_playlists(interaction.guild.id)
+        except Exception:
+            return []
+        current_folded = current.casefold()
+        return [
+            app_commands.Choice(name=pl['name'], value=pl['name'])
+            for pl in playlists
+            if current_folded in pl['name'].casefold()
+        ][:25]
+
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
@@ -483,6 +666,7 @@ class PlaylistCog(commands.Cog):
         name: str,
         position: int,
         append: bool,
+        shuffle: bool = False,
     ) -> None:
         if not interaction.user.voice:
             return await interaction.followup.send(
@@ -498,12 +682,20 @@ class PlaylistCog(commands.Cog):
         if position > 0:
             position = min(position, len(tracks))
             tracks = tracks[position - 1:]
-        else:
-            pass  # play all
+        if shuffle:
+            tracks = list(tracks)
+            random.shuffle(tracks)
 
         # Voice connection
         voice_channel = interaction.user.voice.channel
         voice_client = interaction.guild.voice_client
+
+        if voice_client is not None and not voice_client.is_connected():
+            try:
+                await voice_client.disconnect(force=True)
+            except Exception:
+                pass
+            voice_client = None
 
         if voice_client is None:
             import asyncio
@@ -520,8 +712,6 @@ class PlaylistCog(commands.Cog):
         elif voice_client.channel != voice_channel:
             await voice_client.move_to(voice_channel)
 
-        queue = get_queue(self.bot, interaction.guild.id)
-
         items = []
         for track in tracks:
             items.append({
@@ -537,15 +727,13 @@ class PlaylistCog(commands.Cog):
                 'channel': interaction.channel,
             })
 
-        if not append:
-            queue.clear()
-            queue.extend(items)
+        try:
+            await load_guild_state(interaction.guild.id)
+        except Exception:
+            pass
 
-            was_playing = voice_client.is_playing() or voice_client.is_paused()
-            if was_playing:
-                voice_client.stop()
-            else:
-                await play_next(self.bot, interaction.guild)
+        if not append:
+            await replace_queue_and_start(self.bot, interaction.guild, items)
 
             await interaction.followup.send(
                 f"📋 Плейлист **{name}** поставлен в очередь "
@@ -553,13 +741,12 @@ class PlaylistCog(commands.Cog):
             )
             return
 
-        queue.extend(items)
-        if voice_client.is_playing() or voice_client.is_paused():
+        result = await enqueue_items(self.bot, interaction.guild, items)
+        if result == 'queued':
             await interaction.followup.send(
                 f"➕ Добавлено в очередь из плейлиста **{name}** ({len(items)} треков)."
             )
         else:
-            await play_next(self.bot, interaction.guild)
             await interaction.followup.send(
                 f"📋 Играет плейлист **{name}** ({len(items)} треков)."
             )
@@ -597,8 +784,14 @@ class PlaylistCog(commands.Cog):
             )
 
     @app_commands.command(name='playlist_add', description="Добавить трек по поиску YouTube в плейлист")
+    @app_commands.autocomplete(name=playlist_name_autocomplete)
     async def playlist_add(self, interaction: discord.Interaction, name: str, query: str):
         await interaction.response.defer()
+
+        if not await db.get_playlist(interaction.guild.id, name):
+            return await interaction.followup.send(
+                f"❌ Плейлист **{name}** не найден.", ephemeral=True
+            )
 
         tracks = await YTDLSource.search(query, loop=self.bot.loop)
         if not tracks:
@@ -634,6 +827,11 @@ class PlaylistCog(commands.Cog):
             )
 
     @app_commands.command(name='playlist_addurl', description="Добавить трек по ссылке в плейлист")
+    @app_commands.autocomplete(name=playlist_name_autocomplete)
+    @app_commands.choices(kind=[
+        app_commands.Choice(name="YouTube / другой сайт (yt-dlp)", value="YouTube"),
+        app_commands.Choice(name="Радио (прямая ссылка)", value="Radio"),
+    ])
     async def playlist_addurl(
         self,
         interaction: discord.Interaction,
@@ -686,30 +884,60 @@ class PlaylistCog(commands.Cog):
                 f"❌ Плейлист **{name}** не найден.", ephemeral=True
             )
 
-    @app_commands.command(name='playlist_addlocal', description="Добавить локальный файл в плейлист")
-    async def playlist_addlocal(self, interaction: discord.Interaction, name: str, filename: str):
-        import os
-        import config
+    async def playlist_addlocal_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        current_folded = current.replace('\\', '/').casefold()
+        choices = []
+        for track_path in list_local_tracks():
+            if current_folded and current_folded not in track_path.casefold():
+                continue
+            # Discord limits autocomplete choice names/values to 100 chars.
+            if len(track_path) > 100:
+                continue
+            choices.append(app_commands.Choice(name=track_path, value=track_path))
+            if len(choices) >= 25:
+                break
+        return choices
 
-        base = os.path.basename(filename)
-        full_path = os.path.join(config.MUSIC_FOLDER, base)
-        if not os.path.exists(full_path):
+    @app_commands.command(name='playlist_addlocal', description="Добавить локальный файл в плейлист")
+    @app_commands.autocomplete(
+        name=playlist_name_autocomplete,
+        filename=playlist_addlocal_autocomplete,
+    )
+    async def playlist_addlocal(self, interaction: discord.Interaction, name: str, filename: str):
+        try:
+            normalized = normalize_track_path(filename)
+            full_path = resolve_local_path(normalized)
+        except ValueError:
+            return await interaction.response.send_message(
+                "❌ Недопустимый путь к файлу.", ephemeral=True
+            )
+        if not os.path.isfile(full_path):
             return await interaction.response.send_message(
                 f"❌ Файл `{filename}` не найден.", ephemeral=True
             )
+        if not is_supported_audio(normalized):
+            return await interaction.response.send_message(
+                f"❌ Файл `{filename}` не является поддерживаемым аудиофайлом.",
+                ephemeral=True,
+            )
 
+        title = local_track_title(normalized)[:100]
         ok = await db.add_track(
             interaction.guild.id,
             name,
-            title=base[:100],
-            file_name=base,
+            title=title,
+            file_name=normalized,
             source_type='Local',
             duration_sec=0,
             added_by=interaction.user.mention,
         )
         if ok:
             await interaction.response.send_message(
-                f"➕ В плейлист **{name}**: `{base}`"
+                f"➕ В плейлист **{name}**: `{normalized}`"
             )
         else:
             await interaction.response.send_message(
@@ -737,6 +965,7 @@ class PlaylistCog(commands.Cog):
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name='playlist_show', description="Показать треки плейлиста")
+    @app_commands.autocomplete(name=playlist_name_autocomplete)
     async def playlist_show(self, interaction: discord.Interaction, name: str):
         tracks = await db.get_playlist_tracks(interaction.guild.id, name)
         if not tracks:
@@ -759,17 +988,20 @@ class PlaylistCog(commands.Cog):
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name='playlist_play', description="Запустить плейлист в очередь")
+    @app_commands.autocomplete(name=playlist_name_autocomplete)
     async def playlist_play(
         self,
         interaction: discord.Interaction,
         name: str,
         position: int = 0,
         append: bool = False,
+        shuffle: bool = False,
     ):
         await interaction.response.defer()
-        await self._play_playlist(interaction, name, position, append)
+        await self._play_playlist(interaction, name, position, append, shuffle=shuffle)
 
     @app_commands.command(name='playlist_remove', description="Удалить трек из плейлиста")
+    @app_commands.autocomplete(name=playlist_name_autocomplete)
     async def playlist_remove(
         self,
         interaction: discord.Interaction,
@@ -793,6 +1025,7 @@ class PlaylistCog(commands.Cog):
             )
 
     @app_commands.command(name='playlist_move', description="Переместить трек в плейлисте")
+    @app_commands.autocomplete(name=playlist_name_autocomplete)
     async def playlist_move(
         self,
         interaction: discord.Interaction,
@@ -811,6 +1044,7 @@ class PlaylistCog(commands.Cog):
             )
 
     @app_commands.command(name='playlist_delete', description="Удалить плейлист")
+    @app_commands.autocomplete(name=playlist_name_autocomplete)
     async def playlist_delete(self, interaction: discord.Interaction, name: str):
         ok = await db.delete_playlist(interaction.guild.id, name)
         if ok:

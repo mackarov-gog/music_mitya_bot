@@ -13,7 +13,7 @@ class AutoplayCog(commands.Cog):
         self.bot = bot
 
     @app_commands.command(name='chainplay',
-                          description="Режим «По цепочке»: бот сам подбирает следующий трек")
+                          description="Автоподбор: похожий трек YouTube или случайный локальный трек")
     async def chainplay(self, interaction: discord.Interaction):
         guild_id = interaction.guild.id
 
@@ -32,7 +32,7 @@ class AutoplayCog(commands.Cog):
         status = "✅ **включён**" if new_state else "⏹ **выключен**"
         await interaction.response.send_message(
             f"🔗 Режим «По цепочке» {status}.\n"
-            f"{'Бот будет сам подбирать похожие треки, когда очередь закончится.' if new_state else ''}"
+            f"{'Когда очередь закончится, бот подберёт похожий трек YouTube или случайный файл из локальной библиотеки.' if new_state else ''}"
         )
 
 

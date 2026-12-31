@@ -3,9 +3,7 @@ from discord.ext import commands
 from discord import app_commands
 import asyncio
 from utils.radio_api import search_radio_stations
-from utils.i18n import desc_localizations
-from utils.music_player import get_queue, play_next, load_guild_state, get_volume
-import config
+from utils.music_player import load_guild_state, replace_queue_and_start
 
 class RadioSelectView(discord.ui.View):
     def __init__(self, stations, user):
@@ -30,7 +28,9 @@ class RadioSelectView(discord.ui.View):
             await interaction.response.send_message("❌ Вы не можете выбирать на чужом пульте!", ephemeral=True)
             return
         self.selected_station = self.stations[int(interaction.data["values"][0])]
-        await interaction.response.defer()
+        await interaction.response.edit_message(
+            content="⏳ Подключаю станцию...", view=None
+        )
         self.stop()
 
 class RadioCog(commands.Cog):
@@ -65,6 +65,13 @@ class RadioCog(commands.Cog):
         voice_channel = interaction.user.voice.channel
         voice_client = interaction.guild.voice_client
 
+        if voice_client is not None and not voice_client.is_connected():
+            try:
+                await voice_client.disconnect(force=True)
+            except Exception:
+                pass
+            voice_client = None
+
         if voice_client is None:
             try:
                 voice_client = await voice_channel.connect(timeout=20.0)
@@ -78,30 +85,16 @@ class RadioCog(commands.Cog):
         elif voice_client.channel != voice_channel:
             await voice_client.move_to(voice_channel)
 
-        queue = get_queue(self.bot, interaction.guild.id)
-        queue.clear()
-
-        volume = await get_volume(interaction.guild.id) / 100.0
-        source = discord.FFmpegPCMAudio(station['url'], **config.RADIO_FFMPEG_OPTIONS)
-        source = discord.PCMVolumeTransformer(source, volume=volume)
-
-        queue.append({
-            'source': source,
+        item = {
+            'source': None,
             'title': station['name'],
             'url': station['url'],
             'duration_sec': 0,
             'user_mention': interaction.user.mention,
             'type': 'Radio',
             'channel': interaction.channel
-        })
-
-        # Если сейчас что-то играет — vc.stop() сам триггерит play_next
-        # через after-callback (без гонки двух play_next).
-        was_playing = voice_client.is_playing() or voice_client.is_paused()
-        if was_playing:
-            voice_client.stop()
-        else:
-            await play_next(self.bot, interaction.guild)
+        }
+        await replace_queue_and_start(self.bot, interaction.guild, [item])
 
         await message.edit(content=f"📻 Играет радио: **{station['name']}**", view=None)
 

@@ -49,6 +49,12 @@ class MusicBot(commands.Bot):
 
     async def setup_hook(self):
         _log("=== SETUP_HOOK START ===")
+        if not config.ytdl_js_runtime_available():
+            _log(
+                "WARNING: JS runtime для YouTube не найден. Установите Node.js 22+ "
+                "или Deno 2.3+ (или задайте YTDL_JS_RUNTIME_PATH) — иначе yt-dlp "
+                "может не получить все аудиоформаты YouTube."
+            )
         try:
             await init_db()
             _log("База данных инициализирована.")
@@ -129,12 +135,15 @@ class MusicBot(commands.Bot):
             from utils.music_player import (
                 queues, playback_timers, radio_pause_states,
                 last_player_messages, last_played_items, repeat_states,
+                local_autoplay_history, invalidate_playback,
             )
             guild_id = before.channel.guild.id
+            invalidate_playback(guild_id)
             queues.pop(guild_id, None)
             playback_timers.pop(guild_id, None)
             radio_pause_states.pop(guild_id, None)
             last_played_items.pop(guild_id, None)
+            local_autoplay_history.pop(guild_id, None)
             repeat_states.pop(guild_id, None)
             msg = last_player_messages.pop(guild_id, None)
             if msg is not None:

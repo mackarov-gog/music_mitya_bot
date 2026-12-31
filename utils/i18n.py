@@ -51,9 +51,10 @@ T = {
         'help_player': '🎮 **Плеер**',
         'help_playlists': '📋 **Плейлисты**',
         'help_settings': '⚙️ **Настройки**',
-        'cmd_play': 'Найти и воспроизвести музыку с YouTube (по поиску или ссылке)',
+        'cmd_play': 'Найти музыку на YouTube или открыть ссылку (YouTube и другие сайты yt-dlp)',
         'cmd_radio': 'Найти и включить интернет-радиостанцию',
-        'cmd_playlocal': 'Выбрать локальный файл из списка и запустить (или по имени)',
+        'cmd_library': 'Локальная библиотека: поиск, выбор трека, «играть всё» или «перемешать»',
+        'cmd_playlocal': 'Открыть список локальных файлов и выбрать трек',
         'cmd_volume': 'Установить громкость 0–200%',
         'cmd_queue': 'Показать текущую очередь',
         'cmd_pause': 'Поставить на паузу',
@@ -62,22 +63,23 @@ T = {
         'cmd_skipto': 'Пропустить несколько треков (указать количество)',
         'cmd_seek': 'Перемотать трек на указанную секунду',
         'cmd_stop': 'Остановить и очистить очередь',
-        'cmd_chainplay': 'Переключить режим «По цепочке» (автоподбор похожих)',
+        'cmd_chainplay': 'Автоподбор: похожие треки YouTube или случайный трек из локальной библиотеки',
+        'cmd_start': 'Запустить бота: подключиться, продолжить паузу или запустить очередь',
         'cmd_menu': 'Показать панель управления плеером',
         'cmd_help': 'Показать эту справку',
         'cmd_language': 'Выбрать язык бота',
         'cmd_playlist': 'Управление серверными плейлистами (см. ниже)',
-        'player_buttons': 'Кнопки плеера: ⏮️ предыдущий · ⏯️ пауза · ⏭️ скип · 🔀 перемешать · 🔁 повтор · 🔗 цепочка · 📜 очередь · 📋 плейлисты · 🔊 громкость · ⏹️ стоп',
-        'playlist_cmds': ('`/playlist create <name>` — создать\n'
-                          '`/playlist add <name> <query>` — добавить по поиску\n'
-                          '`/playlist addurl <name> <url> [kind]` — добавить по ссылке\n'
-                          '`/playlist addlocal <name> <file>` — добавить локальный файл\n'
-                          '`/playlist list` — список\n'
-                          '`/playlist show <name>` — показать треки\n'
-                          '`/playlist play <name> [position] [append]` — запустить\n'
-                          '`/playlist remove <name> <position>` — удалить трек\n'
-                          '`/playlist move <name> <from> <to>` — переместить\n'
-                          '`/playlist delete <name>` — удалить плейлист'),
+        'player_buttons': 'Кнопки плеера: ⏮️ предыдущий · ⏯️ пауза · ⏭️ скип · 🔀 перемешать · 🔁 повтор · 🔗 цепочка · 📜 очередь · ➕ добавить в плейлист · 🔊 громкость · ⏹️ стоп',
+        'playlist_cmds': ('`/playlist_create <name>` — создать\n'
+                          '`/playlist_add <name> <query>` — добавить по поиску\n'
+                          '`/playlist_addurl <name> <url> [kind]` — добавить по ссылке\n'
+                          '`/playlist_addlocal <name> <file>` — добавить локальный файл\n'
+                          '`/playlist_list` — список\n'
+                          '`/playlist_show <name>` — показать треки\n'
+                          '`/playlist_play <name> [position] [append] [shuffle]` — запустить\n'
+                          '`/playlist_remove <name> <position>` — удалить трек\n'
+                          '`/playlist_move <name> <from> <to>` — переместить\n'
+                          '`/playlist_delete <name>` — удалить плейлист'),
         'help_footer': 'Серверные плейлисты и настройки сохраняются между перезапусками.',
 
         # Menu
@@ -96,7 +98,7 @@ T = {
 
         # Buttons
         'btn_queue': 'Очередь',
-        'btn_playlists': 'Плейлисты',
+        'btn_add_playlist': 'Добавить в плейлист',
         'btn_seek': 'Перемотка',
         'btn_skipn': 'Скип N',
         'btn_volume': 'Громкость',
@@ -132,9 +134,10 @@ T = {
         'help_player': '🎮 **Player**',
         'help_playlists': '📋 **Playlists**',
         'help_settings': '⚙️ **Settings**',
-        'cmd_play': 'Search and play music from YouTube (by search or link)',
+        'cmd_play': 'Search YouTube or open a link (YouTube and other yt-dlp sites)',
         'cmd_radio': 'Search and play an internet radio station',
-        'cmd_playlocal': 'Pick a local file from a list and play (or by name)',
+        'cmd_library': 'Local library: search, pick a track, play all or shuffle',
+        'cmd_playlocal': 'Open the local file list and pick a track',
         'cmd_volume': 'Set volume 0–200%',
         'cmd_queue': 'Show the current queue',
         'cmd_pause': 'Pause playback',
@@ -143,22 +146,23 @@ T = {
         'cmd_skipto': 'Skip several tracks (specify a number)',
         'cmd_seek': 'Seek the track to a specified second',
         'cmd_stop': 'Stop and clear the queue',
-        'cmd_chainplay': 'Toggle chain-play mode (similar tracks autoplay)',
+        'cmd_chainplay': 'Autoplay: similar YouTube tracks or a random local-library track',
+        'cmd_start': 'Start the bot: connect, resume or start the queue',
         'cmd_menu': 'Show the player control panel',
         'cmd_help': 'Show this help',
         'cmd_language': 'Choose bot language',
         'cmd_playlist': 'Manage server playlists (see below)',
-        'player_buttons': 'Player buttons: ⏮️ prev · ⏯️ pause · ⏭️ skip · 🔀 shuffle · 🔁 repeat · 🔗 chain · 📜 queue · 📋 playlists · 🔊 volume · ⏹️ stop',
-        'playlist_cmds': ('`/playlist create <name>` — create\n'
-                          '`/playlist add <name> <query>` — add by search\n'
-                          '`/playlist addurl <name> <url> [kind]` — add by link\n'
-                          '`/playlist addlocal <name> <file>` — add local file\n'
-                          '`/playlist list` — list\n'
-                          '`/playlist show <name>` — show tracks\n'
-                          '`/playlist play <name> [position] [append]` — play\n'
-                          '`/playlist remove <name> <position>` — remove track\n'
-                          '`/playlist move <name> <from> <to>` — move\n'
-                          '`/playlist delete <name>` — delete playlist'),
+        'player_buttons': 'Player buttons: ⏮️ prev · ⏯️ pause · ⏭️ skip · 🔀 shuffle · 🔁 repeat · 🔗 chain · 📜 queue · ➕ add to playlist · 🔊 volume · ⏹️ stop',
+        'playlist_cmds': ('`/playlist_create <name>` — create\n'
+                          '`/playlist_add <name> <query>` — add by search\n'
+                          '`/playlist_addurl <name> <url> [kind]` — add by link\n'
+                          '`/playlist_addlocal <name> <file>` — add local file\n'
+                          '`/playlist_list` — list\n'
+                          '`/playlist_show <name>` — show tracks\n'
+                          '`/playlist_play <name> [position] [append] [shuffle]` — play\n'
+                          '`/playlist_remove <name> <position>` — remove track\n'
+                          '`/playlist_move <name> <from> <to>` — move\n'
+                          '`/playlist_delete <name>` — delete playlist'),
         'help_footer': 'Server playlists and settings persist across restarts.',
 
         # Menu
@@ -177,7 +181,7 @@ T = {
 
         # Buttons
         'btn_queue': 'Queue',
-        'btn_playlists': 'Playlists',
+        'btn_add_playlist': 'Add to playlist',
         'btn_seek': 'Seek',
         'btn_skipn': 'Skip N',
         'btn_volume': 'Volume',
@@ -226,6 +230,10 @@ COMMAND_DESC = {
         'ru': 'Выбрать локальный файл и воспроизвести',
         'en': 'Pick a local file and play it',
     },
+    'library': {
+        'ru': 'Локальная библиотека: поиск, выбор, «играть всё» или «перемешать»',
+        'en': 'Local library: search, pick, play all or shuffle',
+    },
     'volume': {
         'ru': 'Установить громкость (0–200%)',
         'en': 'Set volume (0–200%)',
@@ -261,6 +269,10 @@ COMMAND_DESC = {
     'chainplay': {
         'ru': 'Режим «По цепочке»: автоподбор похожих треков',
         'en': 'Chain-play: autoplay similar tracks',
+    },
+    'start': {
+        'ru': 'Запустить бота: подключиться и начать воспроизведение',
+        'en': 'Start the bot: connect and begin playback',
     },
     'menu': {
         'ru': 'Показать панель управления плеером',

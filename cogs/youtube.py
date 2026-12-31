@@ -4,9 +4,8 @@ from discord import app_commands
 import asyncio
 import datetime
 from utils.ytdl_source import YTDLSource
-from utils.i18n import desc_localizations
 from utils.music_player import (
-    get_queue, play_next, load_guild_state, get_volume, set_volume,
+    enqueue_items, get_queue, load_guild_state, set_volume,
     skip_tracks, seek_playback,
 )
 
@@ -32,7 +31,9 @@ class TrackSelectView(discord.ui.View):
         if interaction.user != self.user:
             return await interaction.response.send_message("❌ Это не ваш поиск!", ephemeral=True)
         self.index = int(self.select.values[0])
-        await interaction.response.defer()
+        await interaction.response.edit_message(
+            content="⏳ Загружаю выбранный трек...", view=None
+        )
         self.stop()
 
 
@@ -52,19 +53,29 @@ class YouTubeCog(commands.Cog):
         except Exception:
             pass
 
-        volume = await get_volume(interaction.guild.id) / 100.0
         selected_data = None
         playlist_entries = None
+        query = query.strip()
+        if not query:
+            return await interaction.followup.send("❌ Пустой запрос.")
 
-        if query.startswith("http"):
+        if query.startswith(("http://", "https://")):
             try:
-                # Try to detect a playlist first (list= or /playlist/ in URL)
-                playlist_entries = await YTDLSource.extract_playlist(query, loop=self.bot.loop, limit=50)
+                # Collections are extracted flat (lazily) instead of resolving
+                # every stream up front. Single links are resolved once here
+                # and again lazily only when they reach the queue head.
+                if YTDLSource.is_playlist_url(query):
+                    playlist_entries = await YTDLSource.extract_playlist(
+                        query, loop=self.bot.loop, limit=50
+                    )
                 if not playlist_entries:
-                    source = await YTDLSource.from_url(query, loop=self.bot.loop, stream=True, volume=volume)
-                    if source is None:
-                        return await interaction.followup.send("❌ Не удалось получить трек по ссылке.")
-                    selected_data = source.data
+                    selected_data = await YTDLSource.extract_info(
+                        query, loop=self.bot.loop, download=False
+                    )
+                if not playlist_entries and selected_data is None:
+                    return await interaction.followup.send(
+                        "❌ Не удалось получить трек по ссылке."
+                    )
             except Exception as e:
                 return await interaction.followup.send(f"❌ Ошибка загрузки: {e}")
         else:
@@ -80,13 +91,20 @@ class YouTubeCog(commands.Cog):
                 return await search_msg.edit(content="⏰ Время поиска истекло.", view=None)
 
             selected_data = tracks[view.index]
-            await search_msg.delete()
-            source = await YTDLSource.regather_stream(selected_data, loop=self.bot.loop, volume=volume)
-            if source is None:
-                return await interaction.followup.send("❌ Не удалось загрузить трек.")
+            try:
+                await search_msg.delete()
+            except Exception:
+                pass
 
         voice_channel = interaction.user.voice.channel
         voice_client = interaction.guild.voice_client
+
+        if voice_client is not None and not voice_client.is_connected():
+            try:
+                await voice_client.disconnect(force=True)
+            except Exception:
+                pass
+            voice_client = None
 
         if voice_client is None:
             try:
@@ -101,12 +119,10 @@ class YouTubeCog(commands.Cog):
         elif voice_client.channel != voice_channel:
             await voice_client.move_to(voice_channel)
 
-        queue = get_queue(self.bot, interaction.guild.id)
-
         # --- Playlist by link: enqueue all tracks lazily -------------------- #
         if playlist_entries:
-            for entry in playlist_entries:
-                queue.append({
+            items = [
+                {
                     'source': None,
                     'title': entry.get('title') or 'Неизвестный трек',
                     'url': entry.get('webpage_url'),
@@ -115,35 +131,47 @@ class YouTubeCog(commands.Cog):
                     'user_mention': interaction.user.mention,
                     'type': 'YouTube',
                     'channel': interaction.channel
-                })
+                }
+                for entry in playlist_entries
+            ]
 
-            if voice_client.is_playing() or voice_client.is_paused():
-                await interaction.followup.send(
-                    f"📃 Добавлен плейлист: **{len(playlist_entries)} треков** добавлено в очередь."
+            result = await enqueue_items(self.bot, interaction.guild, items)
+            if result == 'queued':
+                message = (
+                    f"📃 Добавлен плейлист: **{len(items)} треков** "
+                    "добавлено в очередь."
                 )
             else:
-                await play_next(self.bot, interaction.guild)
-                await interaction.followup.send(
-                    f"📃 Плейлист запущен: **{len(playlist_entries)} треков** в очереди."
+                message = (
+                    f"📃 Плейлист запущен: **{len(items)} треков** в очереди."
                 )
+            await interaction.followup.send(message)
             return
 
         # --- Single track ---------------------------------------------------- #
-        queue.append({
-            'source': source,
-            'title': source.title,
-            'url': selected_data.get('webpage_url'),
-            'thumbnail': source.thumbnail,
+        webpage_url = selected_data.get('webpage_url') or selected_data.get('original_url')
+        if not webpage_url:
+            return await interaction.followup.send(
+                "❌ Не удалось определить ссылку на трек."
+            )
+        title = selected_data.get('title') or 'Неизвестный трек'
+        item = {
+            'source': None,
+            'title': title,
+            'url': webpage_url,
+            'thumbnail': selected_data.get('thumbnail'),
             'duration_sec': int(selected_data.get('duration', 0)),
             'user_mention': interaction.user.mention,
             'type': 'YouTube',
             'channel': interaction.channel
-        })
+        }
 
-        if voice_client.is_playing() or voice_client.is_paused():
-            await interaction.followup.send(f"➕ Добавлено в очередь: **{source.title}**")
+        result = await enqueue_items(self.bot, interaction.guild, [item])
+        if result == 'queued':
+            message = f"➕ Добавлено в очередь: **{title}**"
         else:
-            await play_next(self.bot, interaction.guild)
+            message = f"▶️ Играю: **{title}**"
+        await interaction.followup.send(message)
 
     @app_commands.command(name='skip', description="Пропустить текущий трек")
     async def skip(self, interaction: discord.Interaction):
@@ -192,12 +220,15 @@ class YouTubeCog(commands.Cog):
             from utils.music_player import (
                 queues, playback_timers, radio_pause_states,
                 last_player_messages, last_played_items, repeat_states,
+                local_autoplay_history, invalidate_playback,
             )
             guild_id = interaction.guild.id
+            invalidate_playback(guild_id)
             queues.pop(guild_id, None)
             playback_timers.pop(guild_id, None)
             radio_pause_states.pop(guild_id, None)
             last_played_items.pop(guild_id, None)
+            local_autoplay_history.pop(guild_id, None)
             repeat_states.pop(guild_id, None)
             msg = last_player_messages.pop(guild_id, None)
             if msg is not None:

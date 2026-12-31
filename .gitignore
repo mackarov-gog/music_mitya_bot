@@ -28,8 +28,6 @@ __pycache__/
 secrets.h
 firmware/**/secrets.h
 
-<<<<<<< Updated upstream
-=======
 music_library/
 data/
 .db/
@@ -37,6 +35,3 @@ data/
 *.db-shm
 
 План.txt
-
->>>>>>> Stashed changes
-
